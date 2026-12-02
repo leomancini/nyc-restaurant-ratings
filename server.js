@@ -125,6 +125,23 @@ async function getRestaurantDetails(camis) {
   };
 }
 
+// Short-lived cache so a share preview (page + image request) only hits the API once
+const DETAILS_TTL = 10 * 60 * 1000;
+const DETAILS_CACHE_MAX = 500;
+const detailsCache = new Map();
+
+async function getCachedRestaurantDetails(camis) {
+  const hit = detailsCache.get(camis);
+  if (hit && Date.now() - hit.at < DETAILS_TTL) return hit.details;
+  const details = await getRestaurantDetails(camis);
+  detailsCache.delete(camis);
+  detailsCache.set(camis, { at: Date.now(), details });
+  if (detailsCache.size > DETAILS_CACHE_MAX) {
+    detailsCache.delete(detailsCache.keys().next().value);
+  }
+  return details;
+}
+
 // Search restaurants by name and/or address
 app.get("/api/search", async (req, res) => {
   try {
@@ -376,54 +393,190 @@ function generateAppleTouchIcon() {
   writeFileSync(outPath, canvas.toBuffer("image/png"));
 }
 
+// Break text into lines that fit maxWidth, hard-splitting words that are too long
+function wrapText(ctx, text, maxWidth) {
+  const lines = [];
+  let line = "";
+  for (let word of text.split(/\s+/).filter(Boolean)) {
+    while (ctx.measureText(word).width > maxWidth) {
+      let n = word.length - 1;
+      while (n > 1 && ctx.measureText(word.slice(0, n)).width > maxWidth) n--;
+      if (line) lines.push(line);
+      lines.push(word.slice(0, n));
+      line = "";
+      word = word.slice(n);
+    }
+    const next = line ? `${line} ${word}` : word;
+    if (ctx.measureText(next).width > maxWidth) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = next;
+    }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+// Per-restaurant OG image: grade box on the left, name and address on the right
+function renderRestaurantOgImage(details) {
+  const W = 1200, H = 630;
+  const canvas = createCanvas(W, H);
+  const ctx = canvas.getContext("2d");
+
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, W, H);
+
+  const hasGrade = ["A", "B", "C"].includes(details.grade);
+  const color = hasGrade ? GRADE_COLORS[details.grade] : "#111";
+  const letter = hasGrade ? details.grade : "?";
+
+  const pad = 90;
+  const boxSize = 300;
+  const border = 18;
+  const boxX = pad + border / 2;
+  const boxY = H / 2 - boxSize / 2;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = border;
+  ctx.strokeRect(boxX, boxY, boxSize, boxSize);
+
+  ctx.fillStyle = color;
+  ctx.font = '180px "Home Video"';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(letter, boxX + boxSize / 2, H / 2);
+
+  const textX = boxX + boxSize + border / 2 + 70;
+  const textW = W - pad - textX;
+  const name = (details.name || "Restaurant").toUpperCase();
+  const address = `${details.building || ""} ${details.street || ""}`.trim().toUpperCase();
+  const boro = (details.boro || "").toUpperCase();
+
+  // Shrink the name until it fits in three lines
+  let nameSize = 84;
+  let nameLines;
+  for (; ; nameSize -= 6) {
+    ctx.font = `${nameSize}px "Home Video"`;
+    nameLines = wrapText(ctx, name, textW);
+    if (nameLines.length <= 3 || nameSize <= 48) break;
+  }
+  if (nameLines.length > 3) {
+    nameLines = nameLines.slice(0, 3);
+    let last = nameLines[2];
+    while (last.length > 1 && ctx.measureText(`${last}...`).width > textW) last = last.slice(0, -1);
+    nameLines[2] = `${last}...`;
+  }
+
+  const subSize = 34;
+  ctx.font = `${subSize}px "Home Video"`;
+  const subLines = [address, boro].filter(Boolean).flatMap((t) => wrapText(ctx, t, textW)).slice(0, 3);
+
+  const nameLineH = Math.round(nameSize * 1.15);
+  const subLineH = Math.round(subSize * 1.4);
+  const gap = 28;
+  const totalH = nameLines.length * nameLineH + (subLines.length ? gap + subLines.length * subLineH : 0);
+  let y = H / 2 - totalH / 2;
+
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#111";
+  ctx.font = `${nameSize}px "Home Video"`;
+  for (const line of nameLines) {
+    ctx.fillText(line, textX, y + nameLineH / 2);
+    y += nameLineH;
+  }
+
+  y += gap;
+  ctx.fillStyle = "#aaa";
+  ctx.font = `${subSize}px "Home Video"`;
+  for (const line of subLines) {
+    ctx.fillText(line, textX, y + subLineH / 2);
+    y += subLineH;
+  }
+
+  return canvas.toBuffer("image/png");
+}
+
 generateOgImages();
 generateAppleTouchIcon();
+
+app.get("/og/restaurant/:camis.png", async (req, res) => {
+  if (!/^\d+$/.test(req.params.camis)) return res.status(404).end();
+  try {
+    const details = await getCachedRestaurantDetails(req.params.camis);
+    if (!details) return res.status(404).end();
+    res.set("Content-Type", "image/png");
+    res.set("Cache-Control", "public, max-age=3600");
+    res.send(renderRestaurantOgImage(details));
+  } catch (error) {
+    console.error("OG image error:", error);
+    res.status(500).end();
+  }
+});
+
+const escapeHtml = (str) =>
+  String(str).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// Public origin for absolute OG urls. The app sits behind an https proxy in production.
+function getOrigin(req) {
+  const host = req.get("host") || "";
+  const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host);
+  const proto = req.get("x-forwarded-proto")?.split(",")[0].trim() || (isLocal ? "http" : "https");
+  return `${proto}://${host}`;
+}
 
 // SPA fallback with OG meta injection
 const indexHtml = readFileSync(join(__dirname, "dist", "index.html"), "utf-8");
 
 app.get("*", async (req, res) => {
+  const origin = getOrigin(req);
   const match = req.path.match(/^\/restaurant\/(\d+)/);
   if (!match) {
     const homeOgTags = `
     <meta property="og:title" content="NYC Restaurant Ratings" />
     <meta property="og:description" content="Search NYC restaurant health inspection grades" />
-    <meta property="og:image" content="${req.protocol}://${req.get("host")}/og/home.png" />
+    <meta property="og:image" content="${origin}/og/home.png" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:image" content="${req.protocol}://${req.get("host")}/og/home.png" />`;
+    <meta name="twitter:image" content="${origin}/og/home.png" />`;
     return res.send(indexHtml.replace("</head>", `${homeOgTags}\n</head>`));
   }
 
   const camis = match[1];
   try {
-    const details = await getRestaurantDetails(camis);
+    const details = await getCachedRestaurantDetails(camis);
     if (!details) return res.send(indexHtml);
 
     const name = details.name || "Restaurant";
-    const titleCase = name.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+    const titleCase = name.toLowerCase().replace(/(^|[\s\-/&(.])([a-z])/g, (m, pre, c) => pre + c.toUpperCase());
     const address = `${details.building || ""} ${details.street || ""}`.trim();
     const boro = (details.boro || "").toUpperCase();
     const grade = details.grade || "";
     const gradeText = grade && ["A", "B", "C"].includes(grade) ? ` – Grade ${grade}` : "";
 
-    const ogUrl = `${req.protocol}://${req.get("host")}${req.path}`;
-    const ogKey = ["A", "B", "C"].includes(grade) ? grade.toLowerCase() : "unknown";
-    const ogImage = `${req.protocol}://${req.get("host")}/og/${ogKey}.png`;
-    const description = `${address} * ${boro}${gradeText}`;
+    const title = escapeHtml(`${titleCase} – NYC Restaurant Ratings`);
+    const description = escapeHtml(`${address} * ${boro}${gradeText}`);
+    const ogUrl = escapeHtml(`${origin}${req.path}`);
+    // Grade + date in the query so previews refresh when the grade changes
+    const version = encodeURIComponent(`${grade || "none"}-${details.gradeDate || ""}`);
+    const ogImage = `${origin}/og/restaurant/${camis}.png?v=${version}`;
 
     const ogTags = `
-    <meta property="og:title" content="${titleCase} – NYC Restaurant Ratings" />
+    <meta name="description" content="${description}" />
+    <meta property="og:title" content="${title}" />
     <meta property="og:description" content="${description}" />
     <meta property="og:image" content="${ogImage}" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
     <meta property="og:url" content="${ogUrl}" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="${titleCase} – NYC Restaurant Ratings" />
+    <meta name="twitter:title" content="${title}" />
     <meta name="twitter:description" content="${description}" />
     <meta name="twitter:image" content="${ogImage}" />`;
 
-    const html = indexHtml.replace("</head>", `${ogTags}\n</head>`);
+    const html = indexHtml
+      .replace(/<title>.*?<\/title>/, () => `<title>${title}</title>`)
+      .replace("</head>", () => `${ogTags}\n</head>`);
     res.send(html);
   } catch {
     res.send(indexHtml);
