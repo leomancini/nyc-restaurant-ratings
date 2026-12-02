@@ -113,6 +113,19 @@ function App() {
     window.history.pushState(null, "", "/");
   };
 
+  // Keep the tab title in sync with the selected restaurant
+  useEffect(() => {
+    const site = "NYC Restaurant Ratings";
+    if (!selected?.name) {
+      document.title = site;
+      return;
+    }
+    const name = selected.name
+      .toLowerCase()
+      .replace(/(^|[\s\-/&(.])([a-z])/g, (m, pre, c) => pre + c.toUpperCase());
+    document.title = `${name} – ${site}`;
+  }, [selected]);
+
   // Handle slug URLs on load and popstate
   useEffect(() => {
     const loadFromUrl = async () => {

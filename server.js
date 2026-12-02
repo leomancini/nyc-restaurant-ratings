@@ -379,19 +379,31 @@ function generateAppleTouchIcon() {
 generateOgImages();
 generateAppleTouchIcon();
 
+const escapeHtml = (str) =>
+  String(str).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// Public origin for absolute OG urls. The app sits behind an https proxy in production.
+function getOrigin(req) {
+  const host = req.get("host") || "";
+  const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host);
+  const proto = req.get("x-forwarded-proto")?.split(",")[0].trim() || (isLocal ? "http" : "https");
+  return `${proto}://${host}`;
+}
+
 // SPA fallback with OG meta injection
 const indexHtml = readFileSync(join(__dirname, "dist", "index.html"), "utf-8");
 
 app.get("*", async (req, res) => {
+  const origin = getOrigin(req);
   const match = req.path.match(/^\/restaurant\/(\d+)/);
   if (!match) {
     const homeOgTags = `
     <meta property="og:title" content="NYC Restaurant Ratings" />
     <meta property="og:description" content="Search NYC restaurant health inspection grades" />
-    <meta property="og:image" content="${req.protocol}://${req.get("host")}/og/home.png" />
+    <meta property="og:image" content="${origin}/og/home.png" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:image" content="${req.protocol}://${req.get("host")}/og/home.png" />`;
+    <meta name="twitter:image" content="${origin}/og/home.png" />`;
     return res.send(indexHtml.replace("</head>", `${homeOgTags}\n</head>`));
   }
 
@@ -401,29 +413,35 @@ app.get("*", async (req, res) => {
     if (!details) return res.send(indexHtml);
 
     const name = details.name || "Restaurant";
-    const titleCase = name.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+    const titleCase = name.toLowerCase().replace(/(^|[\s\-/&(.])([a-z])/g, (m, pre, c) => pre + c.toUpperCase());
     const address = `${details.building || ""} ${details.street || ""}`.trim();
     const boro = (details.boro || "").toUpperCase();
     const grade = details.grade || "";
     const gradeText = grade && ["A", "B", "C"].includes(grade) ? ` – Grade ${grade}` : "";
 
-    const ogUrl = `${req.protocol}://${req.get("host")}${req.path}`;
+    const title = escapeHtml(`${titleCase} – NYC Restaurant Ratings`);
+    const description = escapeHtml(`${address} * ${boro}${gradeText}`);
+    const ogUrl = escapeHtml(`${origin}${req.path}`);
     const ogKey = ["A", "B", "C"].includes(grade) ? grade.toLowerCase() : "unknown";
-    const ogImage = `${req.protocol}://${req.get("host")}/og/${ogKey}.png`;
-    const description = `${address} * ${boro}${gradeText}`;
+    const ogImage = `${origin}/og/${ogKey}.png`;
 
     const ogTags = `
-    <meta property="og:title" content="${titleCase} – NYC Restaurant Ratings" />
+    <meta name="description" content="${description}" />
+    <meta property="og:title" content="${title}" />
     <meta property="og:description" content="${description}" />
     <meta property="og:image" content="${ogImage}" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
     <meta property="og:url" content="${ogUrl}" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="${titleCase} – NYC Restaurant Ratings" />
+    <meta name="twitter:title" content="${title}" />
     <meta name="twitter:description" content="${description}" />
     <meta name="twitter:image" content="${ogImage}" />`;
 
-    const html = indexHtml.replace("</head>", `${ogTags}\n</head>`);
+    const html = indexHtml
+      .replace(/<title>.*?<\/title>/, () => `<title>${title}</title>`)
+      .replace("</head>", () => `${ogTags}\n</head>`);
     res.send(html);
   } catch {
     res.send(indexHtml);
